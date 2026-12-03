@@ -70,5 +70,42 @@ docker exec "$name" sh -c 'ls /backups/pgtest_rollback-20200101-000000.dump /bac
 sleep 1; mk db.backup backup_keep=0 >/dev/null; sleep 1; mk db.backup backup_keep=0 >/dev/null
 [ "$(docker exec "$name" sh -c 'ls -1 /backups/pgtest_unversioned-*.dump | wc -l')" -ge 3 ] && pass "backup_keep=0 disables retention" || fail "backup_keep=0 pruned"
 
+# Global cap: newest backup_max dumps of the stack over every name shape, ordered by the timestamp in the name
+ex() { docker exec "$name" sh -c "$1"; }
+seed() { ex 'cd /backups && rm -f -- *.dump *.tar.gz .*.tmp; for f in pgtest-20200101-000001 pgtest-v1-20200101-000002 pgtest_rollback-20200101-000003 pgtest_unversioned-20200101-000004 pgtest-v2-20200101-000005 pgtest-v10-20190101-000000 pgtest-pre-pg18 pgtest-old other_x-20200101-000000; do touch $f.dump; done; touch pgtest-old.tar.gz; touch -d 2030-01-01 pgtest-v10-20190101-000000.dump'; }
+present() { ex "ls /backups/$1" >/dev/null 2>&1; }
+seed
+mk db.backup backup_keep=0 backup_max=3 >/dev/null || fail "db.backup with a cap failed"
+new="$(ex 'ls -1 /backups/pgtest_unversioned-2*.dump | sort | tail -1' | xargs -r basename)"
+[ "$(ex 'ls -1 /backups/pgtest*-[0-9]*-[0-9]*.dump | wc -l')" = 3 ] && present pgtest-v2-20200101-000005.dump && present pgtest_unversioned-20200101-000004.dump && pass "backup_max=3 keeps the 3 newest by name timestamp, whatever the shape or mtime" || fail "cap result: $(ex 'ls /backups')"
+present pgtest-pre-pg18.dump && present pgtest-old.tar.gz && present other_x-20200101-000000.dump && pass "files outside the pattern are never removed" || fail "foreign file removed"
+[ "$(ex "stat -c %a /backups/$new")" = 600 ] && pass "dump written with mode 0600" || fail "dump mode: $(ex "stat -c %a /backups/$new")"
+[ -z "$(ex 'ls -A /backups | grep "^\."')" ] && pass "no temp file left behind" || fail "temp file left"
+
+# The dump chosen for a restore is never purged, by the cap or by the per-prefix retention
+seed
+printf 'pgtest-20200101-000001.dump' > "$work/state"
+mk db.backup backup_keep=0 backup_max=1 rollback_state="$work/state" >/dev/null || fail "db.backup with a protected dump failed"
+present pgtest-20200101-000001.dump && ! present pgtest-v1-20200101-000002.dump && ! present pgtest_rollback-20200101-000003.dump && pass "cap spares the resolved dump and the new one" || fail "protected cap: $(ex 'ls /backups')"
+seed
+printf 'pgtest_unversioned-20200101-000004.dump' > "$work/state"
+ex 'touch /backups/pgtest_unversioned-20200101-000005.dump'
+mk db.backup backup_keep=1 backup_max=0 rollback_state="$work/state" >/dev/null || fail "db.backup with a protected prefix dump failed"
+present pgtest_unversioned-20200101-000004.dump && ! present pgtest_unversioned-20200101-000005.dump && pass "per-prefix retention spares the resolved dump" || fail "protected keep: $(ex 'ls /backups')"
+seed
+mk db.backup backup_keep=0 backup_max=0 >/dev/null; [ "$(ex 'ls -1 /backups/pgtest*-[0-9]*-[0-9]*.dump | wc -l')" -ge 7 ] && pass "backup_max=0 is unlimited" || fail "backup_max=0 pruned"
+mk db.backup backup_max=many >/dev/null 2>&1 && fail "invalid backup_max accepted" || pass "invalid backup_max is refused"
+
+# A failing, empty or unreadable dump fails the backup, leaves no file and purges nothing
+seed
+mk db.backup backup_max=1 db_name=missing >/dev/null 2>&1 && fail "pg_dump failure reported success" || pass "pg_dump failure fails the backup"
+[ "$(ex 'ls -A /backups | wc -l')" = 10 ] && pass "failed dump purges nothing and leaves no temp file" || fail "after failed dump: $(ex 'ls -A /backups')"
+for body in ': > "$f"' 'echo junk > "$f"'; do
+  ex "printf '#!/bin/sh\nfor f; do :; done\n$body\n' > /usr/local/bin/pg_dump && chmod +x /usr/local/bin/pg_dump"
+  mk db.backup backup_max=1 >/dev/null 2>&1 && fail "bad dump accepted ($body)" || pass "bad dump fails the backup ($body)"
+  ex 'rm -f /usr/local/bin/pg_dump'
+done
+[ "$(ex 'ls -A /backups | wc -l')" = 10 ] && pass "bad dumps leave nothing behind and purge nothing" || fail "after bad dumps: $(ex 'ls -A /backups')"
+
 if [ "$failures" -gt 0 ]; then echo "$failures failure(s)"; exit 1; fi
 echo "all postgres tests passed"
