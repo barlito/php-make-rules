@@ -20,6 +20,8 @@ backup_path ?= /srv/$(stack_name)/backups
 backup_optional ?=
 # Newest dumps kept per name prefix after a successful backup; 0 keeps every dump
 backup_keep ?= 10
+# Newest dumps of the whole stack kept (any name shape, ordered by the timestamp in the name); 0 = unlimited
+backup_max ?= 30
 backup_label ?=
 rollback_state ?= /tmp/$(stack_name)-rollback-restore
 # Written when the workers must not be restarted blindly: "unsafe", or the tag the workers must run
@@ -68,6 +70,25 @@ restore_script = f=$$(mktemp) || exit 1; \
 
 # pg_dump recreates every non-public schema itself but never public: drop them all, recreate only public
 reset_sql = $(foreach s,$(db_schemas),DROP SCHEMA IF EXISTS $(s) CASCADE;) $(if $(filter public,$(db_schemas)),CREATE SCHEMA public AUTHORIZATION $(db_user);)
+
+# Runs in the db container: $$1 prefix, $$2 timestamp, $$3 backup_keep, $$4 backup_max, $$5 dump to protect (may be empty)
+# The dump is written to a hidden temp name no glob matches, checked, then moved; the purge never runs after a failed dump
+backup_script = umask 077; t="/backups/.$$1-$$2.tmp"; \
+	if ! { pg_dump -U $(db_user) -F c -d $(db_name) -f "$$t" && [ -s "$$t" ] && pg_restore -l "$$t" >/dev/null; } || ! mv "$$t" "/backups/$$1-$$2.dump"; then \
+		rm -f "$$t"; echo "pg_dump failed or wrote an unreadable dump"; exit 1; \
+	fi; \
+	{ \
+		if [ "$$3" -gt 0 ]; then \
+			ls -1 /backups/$$1-$(ts_glob).dump 2>/dev/null | sort -r | tail -n +$$(($$3 + 1)) \
+				| grep -vxF -e "/backups/$$5" -e "/backups/$$1-$$2.dump" | xargs -r rm -f --; \
+		fi; \
+		if [ "$$4" -gt 0 ]; then \
+			for f in /backups/$(stack_name)-$(ts_glob).dump /backups/$(stack_name)[-_]*-$(ts_glob).dump; do \
+				[ -f "$$f" ] && { b=$${f%.dump}; echo "$${b\#$${b%???????????????}} $$f"; }; \
+			done | sort -r | cut -d" " -f2- | tail -n +$$(($$4 + 1)) \
+				| grep -vxF -e "/backups/$$5" -e "/backups/$$1-$$2.dump" | xargs -r rm -f --; \
+		fi; \
+	} || echo "Backup retention failed, the new dump is kept"
 
 # Resolves $$dump (1|true|latest, or a file name) against $(backup_path); needs $$cid, $$dump and $$glob (file pattern used for latest)
 find_dump = case "$$dump" in \
@@ -220,10 +241,12 @@ rollback.migrations:
 	fi
 
 # Custom format (-F c) dump in the host volume $(backup_path), mounted on /backups in the db container; only deploy.prod may skip it (first deploy)
+# Dumps are 0600. Retention after a good dump: backup_keep per name prefix, then backup_max over the whole stack; the dump chosen by rollback.resolve is never purged
 # Named <stack>-<running version>-<ts>.dump; backup_label=<x> gives <stack>_<x>-<ts>.dump and an unknown version <stack>_unversioned-<ts>.dump (rollback never selects those)
 db.backup:
 	$(require_postgres)
 	@case "$(backup_keep)" in ""|*[!0-9]*) echo "backup_keep must be a number, 0 keeps every dump"; exit 1;; esac; \
+	case "$(backup_max)" in ""|*[!0-9]*) echo "backup_max must be a number, 0 keeps every dump"; exit 1;; esac; \
 	$(db_cid); \
 	if [ -n "$$cid" ]; then \
 		ts="$$(date +%Y%m%d-%H%M%S)"; \
@@ -232,12 +255,10 @@ db.backup:
 			$(running_version); \
 			if [ -n "$$version" ]; then prefix="$(stack_name)-$$version"; else prefix="$(stack_name)_unversioned"; fi; \
 		fi; \
+		protect=""; [ ! -f "$(rollback_state)" ] || protect="$$(cat "$(rollback_state)")"; \
+		case "$$protect" in */*) protect="";; esac; \
 		echo "DB backup -> $(backup_path)/$$prefix-$$ts.dump (container $$cid)"; \
-		docker exec -t "$$cid" sh -c "pg_dump -U $(db_user) -F c -d $(db_name) -f /backups/$$prefix-$$ts.dump" || exit 1; \
-		if [ "$(backup_keep)" -gt 0 ]; then \
-			docker exec "$$cid" sh -c "ls -1 /backups/$$prefix-$(ts_glob).dump 2>/dev/null | sort -r | tail -n +$$(($(backup_keep) + 1)) | xargs -r rm -f --" \
-				|| echo "Backup retention failed, the new dump is kept"; \
-		fi; \
+		docker exec -t "$$cid" sh -c '$(backup_script)' sh "$$prefix" "$$ts" "$(backup_keep)" "$(backup_max)" "$$protect" || exit 1; \
 	elif [ -n "$(backup_optional)" ]; then \
 		echo "DB container not found, backup skipped (first deploy?)"; \
 	else \

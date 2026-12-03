@@ -157,7 +157,7 @@ check "rollback defaults" carapp 0 -n rollback && {
     "docker service scale carapp_message_worker=1" \
     "https://carapp.barlito.fr/" \
     "docker container prune -f"
-  hasnt "rollback without RESTORE does not restore" "pg_restore"
+  hasnt "rollback without RESTORE does not restore" "pg_restore -f"
   hasnt "rollback never removes the stack" "stack rm"
 }
 
@@ -201,7 +201,7 @@ check "deploy.prod overridden" custom 0 -n deploy.prod && {
   has "overridden backup" "docker ps --filter label=com.docker.swarm.service.name=ytcg_pg -q"
   has "overridden wait-db" "castor barlito:castor:wait-db-container --service=pg --php-service=app --stack=ytcg"
   has "overridden main service inspected" "docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' ytcg_app"
-  has "overridden backup user" "pg_dump -U postgres -F c -d ytcg_db -f /backups/\$prefix-\$ts.dump"
+  has "overridden backup user" "pg_dump -U postgres -F c -d ytcg_db -f \"\$t\""
   has "overridden smoke path" "https://carapp.barlito.fr/login"
   hasnt "no worker assert without workers" "message_worker"
 }
@@ -278,7 +278,7 @@ FAKE_CID="" check "db.backup without db is an error" carapp fail db.backup && ha
 FAKE_CID="" check "db.backup optional without db" carapp 0 db.backup backup_optional=1 && has "backup skipped" "backup skipped"
 grep -q pg_dump "$work/docker.log" && fail "backup must not run without db" || pass "no pg_dump without db"
 FAKE_CID=abc check "db.backup runs" carapp 0 db.backup && has "backup announces file" "DB backup -> /srv/carapp/backups/carapp_unversioned-"
-grep -q 'exec -t abc sh -c pg_dump -U carapp -F c -d carapp -f /backups/carapp_unversioned-' "$work/docker.log" && pass "pg_dump executed" || fail "pg_dump not executed: $(cat "$work/docker.log")"
+grep -qF 'exec -t abc sh -c umask 077;' "$work/docker.log" && grep -qF 'pg_dump -U carapp -F c -d carapp -f "$t"' "$work/docker.log" && grep -qF 'pg_restore -l "$t"' "$work/docker.log" && grep -q ' sh carapp_unversioned [0-9]*-[0-9]* 10 30 ' "$work/docker.log" && pass "pg_dump executed to a checked temp file" || fail "pg_dump not executed: $(cat "$work/docker.log")"
 grep -q 'ps --filter label=com.docker.swarm.service.name=carapp_db -q' "$work/docker.log" && pass "container found by exact service label" || fail "label filter not used: $(cat "$work/docker.log")"
 grep -q 'filter name=' "$work/docker.log" && fail "name filter used" || pass "no substring name filter"
 
@@ -342,27 +342,29 @@ FAKE_CID=abc RESTORE=1 TAG='v1;x' check "rollback.resolve unsafe TAG" carapp fai
 FAKE_CID=abc FAKE_LATEST="" RESTORE=1 check "rollback.resolve no dump for the version" carapp fail rollback.resolve rollback_state="$work/state" && has "missing version dump explained" "No dump to restore"
 FAKE_CID=abc RESTORE=my.dump TAG='v1;x' check "rollback.resolve named dump ignores TAG" carapp 0 rollback.resolve rollback_state="$work/state"
 
-# --- backup retention: the newest backup_keep dumps of the prefix just written survive
+# --- backup retention: backup_keep per prefix, then backup_max over the stack (the logic itself runs against a real Postgres in tests/postgres.sh)
 : > "$work/docker.log"
 FAKE_CID=abc FAKE_IMAGE='barlito/carapp:v1.1.0' check "db.backup retention default" carapp 0 db.backup
-grep -qF 'ls -1 /backups/carapp-v1.1.0-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].dump' "$work/docker.log" && grep -qF 'tail -n +11 | xargs -r rm -f --' "$work/docker.log" && pass "keeps 10 per versioned prefix by default" || fail "retention: $(cat "$work/docker.log")"
+grep -qF 'ls -1 /backups/$1-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].dump' "$work/docker.log" && grep -qF ' sh carapp-v1.1.0 ' "$work/docker.log" && grep -qF 'tail -n +$(($3 + 1))' "$work/docker.log" && pass "per-prefix retention on the versioned prefix" || fail "retention: $(cat "$work/docker.log")"
+grep -qF '/backups/carapp[-_]*-[0-9]' "$work/docker.log" && grep -qF 'tail -n +$(($4 + 1))' "$work/docker.log" && grep -q ' 10 30 $' "$work/docker.log" && pass "global cap over every name shape, keep 10, max 30" || fail "cap: $(cat "$work/docker.log")"
 : > "$work/docker.log"
-FAKE_CID=abc check "db.backup retention rollback prefix" carapp 0 db.backup backup_label=rollback backup_keep=3
-grep -qF '/backups/carapp_rollback-[0-9]' "$work/docker.log" && grep -qF 'tail -n +4 ' "$work/docker.log" && pass "retention scoped to the rollback prefix" || fail "rollback retention: $(cat "$work/docker.log")"
+FAKE_CID=abc check "db.backup retention rollback prefix" carapp 0 db.backup backup_label=rollback backup_keep=3 backup_max=5
+grep -q ' sh carapp_rollback [0-9]*-[0-9]* 3 5 ' "$work/docker.log" && pass "retention arguments follow the label and the settings" || fail "rollback retention: $(cat "$work/docker.log")"
 : > "$work/docker.log"
-FAKE_CID=abc check "db.backup retention unversioned prefix" carapp 0 db.backup && grep -qF '/backups/carapp_unversioned-[0-9]' "$work/docker.log" && pass "retention scoped to the unversioned prefix" || fail "unversioned retention"
+state="$work/resolved"; echo carapp-v1-20260101-000000.dump > "$state"
+FAKE_CID=abc check "db.backup protects the resolved dump" carapp 0 db.backup rollback_state="$state"
+grep -qF ' carapp-v1-20260101-000000.dump' "$work/docker.log" && pass "resolved dump passed to the purge" || fail "protect: $(cat "$work/docker.log")"
+echo '../etc/passwd' > "$state"; : > "$work/docker.log"
+FAKE_CID=abc check "db.backup ignores a path in the state file" carapp 0 db.backup rollback_state="$state"
+grep -q 'passwd' "$work/docker.log" && fail "path accepted as protected dump" || pass "state file with a path is ignored"
 : > "$work/docker.log"
-FAKE_CID=abc check "db.backup retention disabled" carapp 0 db.backup backup_keep=0
-grep -q 'pg_dump' "$work/docker.log" && ! grep -q 'xargs' "$work/docker.log" && pass "backup_keep=0 keeps every dump" || fail "retention not disabled"
+FAKE_CID=abc check "db.backup retention disabled" carapp 0 db.backup backup_keep=0 backup_max=0
+grep -q ' 0 0 ' "$work/docker.log" && pass "backup_keep=0 backup_max=0 pass 0 to the purge" || fail "retention not disabled"
 : > "$work/docker.log"
 FAKE_CID=abc check "db.backup invalid retention" carapp fail db.backup backup_keep=ten && has "invalid retention explained" "backup_keep must be a number"
 grep -q 'pg_dump' "$work/docker.log" && fail "backup ran with an invalid backup_keep" || pass "invalid backup_keep stops before the dump"
-
-# the retention one-liner against real files: newest by name, other prefixes untouched
-mkdir "$work/ret"
-for f in carapp-v1-20260101-000001 carapp-v1-20260101-000002 carapp-v1-20260101-000003 carapp-v1-20260101-000004 carapp_rollback-20260101-000001 carapp-v1-2-20260101-000001; do : > "$work/ret/$f.dump"; done
-(cd "$work/ret" && ls -1 carapp-v1-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].dump | sort -r | tail -n +3 | xargs -r rm -f --)
-[ "$(ls "$work/ret" | tr '\n' ' ')" = "carapp-v1-2-20260101-000001.dump carapp-v1-20260101-000003.dump carapp-v1-20260101-000004.dump carapp_rollback-20260101-000001.dump " ] && pass "retention drops only the oldest of its own prefix" || fail "retention result: $(ls "$work/ret")"
+FAKE_CID=abc check "db.backup invalid cap" carapp fail db.backup backup_max=ten && has "invalid cap explained" "backup_max must be a number"
+grep -q 'pg_dump' "$work/docker.log" && fail "backup ran with an invalid backup_max" || pass "invalid backup_max stops before the dump"
 
 # --- smoke test retries the whole request
 : > "$FAKE_CURL_LOG"; echo 0 > "$FAKE_CURL_COUNT"

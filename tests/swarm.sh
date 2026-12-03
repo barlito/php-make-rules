@@ -215,7 +215,11 @@ sleep 1
 mk 600 deploy.update TAG=v2 || fail "deploy.update v2 again"
 sql 'UPDATE t SET v = $$mutated-by-v2$$' >/dev/null
 downs_before="$(console_calls 'migrations:execute --down')"
-mk 600 rollback TAG=v1 RESTORE=1 && pass "rollback RESTORE=1" || fail "rollback RESTORE=1"
+resolved="$(ls -1t "$BACKUPS"/swtest-v1-*.dump | head -1)"
+[ "$(ls -1 "$BACKUPS"/swtest*.dump | wc -l)" -ge 3 ] && [ "$(stat -c %a "$resolved")" = 600 ] && pass "dumps are 0600" || fail "dump modes or count: $(ls -l "$BACKUPS")"
+# The cap would keep only the new safety dump: the dump chosen for the restore must survive it
+mk 600 rollback TAG=v1 RESTORE=1 backup_keep=1 backup_max=1 && pass "rollback RESTORE=1" || fail "rollback RESTORE=1"
+[ -f "$resolved" ] && [ "$(ls -1 "$BACKUPS"/swtest*.dump | wc -l)" = 2 ] && pass "cap purged the others, the resolved dump survived" || fail "backups left: $(ls "$BACKUPS")"
 check "stack back on v1 after the restore" state v1 1
 [ "$(sql 'SELECT v FROM t')" = "state-of-v1" ] && pass "database restored from the v1 dump" || fail "table t holds: $(sql 'SELECT v FROM t')"
 [ "$(console_calls 'migrations:execute --down')" = "$downs_before" ] && pass "no migration reverted when restoring" || fail "migrations reverted during a restore"
