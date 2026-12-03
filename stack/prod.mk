@@ -148,14 +148,28 @@ deploy.recover:
 		"") $(MAKE) deploy.workers.scale_up;; \
 		unsafe) $(if $(worker_services),echo "ERROR: workers stay drained: the database and the images may not match. Fix the cause and rerun the deploy or the rollback; deploy.workers.scale_up forces them up."; exit 1,rm -f "$(recover_state)");; \
 		*[!A-Za-z0-9._-]*) echo "ERROR: unreadable $(recover_state), workers left as they are"; exit 1;; \
-		*) $(MAKE) deploy.workers.rollback_image rollback_tag="$$state" && $(MAKE) deploy.workers.scale_up && rm -f "$(recover_state)";; \
+		*) $(MAKE) deploy.workers.rollback_image rollback_tag="$$state" && rm -f "$(recover_state)";; \
 	esac
 
+# One operation per worker: new image and configured replicas together
 deploy.workers.rollback_image:
-	$(foreach w,$(worker_services),$(MAKE) docker.service.update args="--with-registry-auth --image $(worker_image_name):$(rollback_tag) $(stack_name)_$(call worker_name,$(w))"$(nl))
+	$(foreach w,$(worker_services),$(MAKE) docker.service.update args="--with-registry-auth --image $(worker_image_name):$(rollback_tag) --replicas $(call worker_replicas,$(w)) $(stack_name)_$(call worker_name,$(w))"$(nl))
 
+# Scales every worker to 0 at once, then waits until none of their tasks is left running (shutdown grace included)
 deploy.workers.drain:
-	$(foreach w,$(worker_services),docker service scale $(stack_name)_$(call worker_name,$(w))=0$(nl))
+	$(foreach w,$(worker_services),docker service scale --detach $(stack_name)_$(call worker_name,$(w))=0$(nl))
+	$(foreach w,$(worker_services),$(MAKE) deploy.worker.wait_stopped worker=$(w)$(nl))
+
+deploy.worker.wait_stopped:
+	@svc=$(stack_name)_$(call worker_name,$(worker)); end=$$(($$(date +%s) + $(deploy_timeout))); \
+	while :; do \
+		tasks="$$(docker service ps "$$svc" --no-trunc --format '{{.CurrentState}}')" || exit 1; \
+		live="$$(printf '%s\n' "$$tasks" | grep -Evc '^(Shutdown|Failed|Complete|Rejected|Orphaned|Remove|$$)')"; \
+		[ "$$live" -eq 0 ] && break; \
+		[ "$$(date +%s)" -lt "$$end" ] || { echo "$$svc still has $$live task(s) running after $(deploy_timeout)s"; exit 1; }; \
+		echo "  waiting for $$live $$svc task(s) to stop"; sleep 2; \
+	done; \
+	echo "$$svc drained"
 
 deploy.workers.scale_up:
 	$(foreach w,$(worker_services),docker service scale $(stack_name)_$(call worker_name,$(w))=$(call worker_replicas,$(w))$(nl))
@@ -166,13 +180,13 @@ deploy.workers.update:
 deploy.workers.start:
 	$(foreach w,$(worker_services),$(MAKE) deploy.worker.start worker=$(w)$(nl))
 
+# Detached: the assert that follows waits for the tasks to run, healthy and stable
 deploy.worker.start:
-	docker service scale $(stack_name)_$(call worker_name,$(worker))=$(call worker_replicas,$(worker))
+	docker service scale --detach $(stack_name)_$(call worker_name,$(worker))=$(call worker_replicas,$(worker))
 	$(MAKE) deploy.assert_image assert_service=$(call worker_name,$(worker)) assert_image=$(worker_image_name)
 
 deploy.worker.update:
-	$(MAKE) docker.service.update args="--with-registry-auth --image $(worker_image_name):$(TAG) $(stack_name)_$(call worker_name,$(worker))"
-	docker service scale $(stack_name)_$(call worker_name,$(worker))=$(call worker_replicas,$(worker))
+	$(MAKE) docker.service.update args="--with-registry-auth --image $(worker_image_name):$(TAG) --replicas $(call worker_replicas,$(worker)) $(stack_name)_$(call worker_name,$(worker))"
 	$(MAKE) deploy.assert_image assert_service=$(call worker_name,$(worker)) assert_image=$(worker_image_name)
 
 # TAG=<tag> required; RESTORE=1|<dump file> restores the DB instead of reverting migrations

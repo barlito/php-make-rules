@@ -109,7 +109,7 @@ check "deploy.prod defaults" carapp 0 -n deploy.prod && {
     "castor barlito:castor:assert-deployed carapp_php barlito/carapp:v1.2.0 --timeout=180 --settle=10" \
     "castor barlito:castor:wait-db-container --service=db --php-service=php --stack=carapp" \
     "doctrine:migrations:migrate --no-interaction --allow-no-migration" \
-    "docker service scale carapp_message_worker=1" \
+    "docker service scale --detach carapp_message_worker=1" \
     "castor barlito:castor:assert-deployed carapp_message_worker barlito/carapp-worker:v1.2.0 --timeout=180 --settle=10" \
     "curl -fsS --connect-timeout 10 --max-time 30 -o /dev/null -w \"  HTTP %{http_code}\\n\" https://carapp.barlito.fr/" \
     "docker container prune -f --filter label=com.docker.stack.namespace=carapp"
@@ -117,20 +117,20 @@ check "deploy.prod defaults" carapp 0 -n deploy.prod && {
   hasnt "deploy.prod never removes the stack" "stack rm"
   has "workers are deployed at 0 replicas" "printf '  %s:\\n    deploy:\\n      replicas: 0\\n' message_worker"
   has "recover state armed before the stack deploy" "echo unsafe > \"/tmp/carapp-recover-state\""
-  order "recover state armed then cleared once migrated" "echo unsafe >" "doctrine:migrations:migrate" "rm -f \"/tmp/carapp-recover-state\"" "docker service scale carapp_message_worker=1"
+  order "recover state armed then cleared once migrated" "echo unsafe >" "doctrine:migrations:migrate" "rm -f \"/tmp/carapp-recover-state\"" "docker service scale --detach carapp_message_worker=1"
   hasnt "prod deploy no longer uses curl --retry" "--retry"
 }
 
 check "deploy.update defaults" carapp 0 -n deploy.update && {
   order "deploy.update sequence" \
     "pg_dump -U carapp" \
-    "docker service scale carapp_message_worker=0" \
+    "docker service scale --detach carapp_message_worker=0" \
+    "svc=carapp_message_worker;" \
     "docker service update --with-registry-auth --image barlito/carapp:v1.2.0 carapp_php" \
     "castor barlito:castor:assert-deployed carapp_php barlito/carapp:v1.2.0" \
     "castor barlito:castor:wait-php-container --service=php --stack=carapp" \
     "doctrine:migrations:migrate" \
-    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 carapp_message_worker" \
-    "docker service scale carapp_message_worker=1" \
+    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
     "castor barlito:castor:assert-deployed carapp_message_worker barlito/carapp-worker:v1.2.0" \
     "https://carapp.barlito.fr/" \
     "docker container prune -f"
@@ -147,14 +147,14 @@ check "rollback defaults" carapp 0 -n rollback && {
     "castor barlito:castor:migrations-rollback-target v1.2.0 --dir=migrations --namespace=DoctrineMigrations" \
     "Will restore" \
     "pg_dump -U carapp -F c -d carapp" \
-    "docker service scale carapp_message_worker=0" \
+    "docker service scale --detach carapp_message_worker=0" \
+    "svc=carapp_message_worker;" \
     "echo unsafe >" \
     "doctrine:migrations:execute --down \"\$version\" --no-interaction" \
     "echo \"v1.2.0\" >" \
     "docker service update --with-registry-auth --image barlito/carapp:v1.2.0 carapp_php" \
     "castor barlito:castor:assert-deployed carapp_php barlito/carapp:v1.2.0" \
-    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 carapp_message_worker" \
-    "docker service scale carapp_message_worker=1" \
+    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
     "https://carapp.barlito.fr/" \
     "docker container prune -f"
   hasnt "rollback without RESTORE does not restore" "pg_restore -f"
@@ -215,10 +215,10 @@ check "rollback overridden" custom 0 -n rollback && has "migrations dir forwarde
 # --- several workers with replicas
 fixture workers 'worker_services=message_worker:2 mailer' 
 check "multi workers update" workers 0 -n deploy.update && {
-  has "drain first worker" "docker service scale carapp_message_worker=0"
-  has "drain second worker" "docker service scale carapp_mailer=0"
-  has "scale first worker back to 2" "docker service scale carapp_message_worker=2"
-  has "scale second worker back to 1" "docker service scale carapp_mailer=1"
+  has "drain first worker" "docker service scale --detach carapp_message_worker=0"
+  has "drain second worker" "docker service scale --detach carapp_mailer=0"
+  has "update first worker to 2 replicas" "--image barlito/carapp-worker:v1.2.0 --replicas 2 carapp_message_worker"
+  has "update second worker to 1 replica" "--image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_mailer"
   has "assert second worker" "castor barlito:castor:assert-deployed carapp_mailer barlito/carapp-worker:v1.2.0"
 }
 check "multi workers recover" workers 0 -n deploy.recover && {
@@ -230,6 +230,7 @@ check "multi workers prod" workers 0 -n deploy.prod && has "assert both workers"
 check "no workers: plain stack deploy" custom 0 -n deploy.prod && {
   hasnt "no override without workers" "replicas: 0"
   hasnt "no worker start without workers" "docker service scale"
+  hasnt "no worker wait without workers" "docker service ps"
 }
 check "deploy.prod migrates through the exact-label lookup" carapp 0 -n deploy.prod && {
   has "app lookup by exact label" "acid=\"\$(docker ps -q --filter label=com.docker.swarm.service.name=carapp_php | head -n1)\""
@@ -238,6 +239,10 @@ check "deploy.prod migrates through the exact-label lookup" carapp 0 -n deploy.p
 check "deploy.migrate main_service" carapp 0 -n deploy.migrate main_service=web && has "migrate uses main_service" "service.name=carapp_web"
 FAKE_APP_CID="" check "deploy.migrate without app" carapp fail deploy.migrate && has "migrate without app explained" "cannot migrate"
 FAKE_APP_CID=$'a1\na2' check "deploy.migrate several replicas" carapp 0 deploy.migrate && grep -qE 'exec -t (APPCID|a1|a2) bin/console doctrine:migrations:migrate' "$work/docker.log" && pass "migrate runs in one container" || fail "migrate"
+
+# --- drain waits for the worker tasks to be really stopped
+FAKE_IMAGE=$'Shutdown 3 seconds ago\nShutdown 2 minutes ago' check "drain wait passes once every task is stopped" carapp 0 deploy.worker.wait_stopped worker=message_worker:1
+FAKE_IMAGE=$'Running 2 seconds ago\nShutdown 2 minutes ago' check "drain wait fails while a task still runs" carapp fail deploy.worker.wait_stopped worker=message_worker:1 deploy_timeout=0 && has "drain timeout is explicit" "still has 1 task(s) running"
 
 # --- recover: workers go back on the rollback tag, or stay drained
 rstate="$work/recover-state"
@@ -250,7 +255,7 @@ check "recover with unsafe state" carapp fail -n deploy.recover recover_state="$
 }
 echo v1.1.0 > "$rstate"
 check "recover after the database step" carapp 0 -n deploy.recover recover_state="$rstate" && {
-  order "workers updated to the rollback tag before scaling up" "docker service update --with-registry-auth --image barlito/carapp-worker:v1.1.0 carapp_message_worker" "docker service scale carapp_message_worker=1"
+  has "workers updated to the rollback tag with their replicas" "docker service update --with-registry-auth --image barlito/carapp-worker:v1.1.0 --replicas 1 carapp_message_worker"
 }
 echo 'v1;x' > "$rstate"
 check "recover with a corrupt state" carapp fail -n deploy.recover recover_state="$rstate" && has "corrupt state refused" "unreadable"

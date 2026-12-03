@@ -27,8 +27,14 @@ include make/entrypoint.mk
 In your `castor.php`:
 
 ```php
+use function Castor\import;
+
+defined('CASTOR_USE_CHDIR') || define('CASTOR_USE_CHDIR', true);
+
 import('make/castor_entrypoint.php');
 ```
+
+Define `CASTOR_USE_CHDIR` before the import: without it Castor 1.8+ prints a deprecation warning at every run. It can only be defined by the project (`castor.php`), not by this repo.
 
 ## Available Rules
 
@@ -79,10 +85,10 @@ import('make/castor_entrypoint.php');
 | Rule | Description |
 |------|-------------|
 | `deploy.prod` | Full rolling `docker stack deploy` of the prod compose file (creates the stack on a first deploy, never `stack rm`): backup, deploy with the workers at 0 replicas (`docker stack deploy` would otherwise start them on the new image before the migrations), assert the main image, wait db, migrate, start the workers and assert their image, smoke, prune. A failure before the workers start leaves them drained (see `deploy.recover`) |
-| `deploy.update` | Rolling image update (`TAG`): backup, drain workers, update main service, assert, migrate, update workers, smoke, prune |
+| `deploy.update` | Rolling image update (`TAG`): backup, drain workers, update main service, assert, migrate, update workers, smoke, prune. The drain scales the workers to 0 without waiting for Swarm convergence, then polls until none of their tasks is left running (`deploy_timeout`, shutdown grace period included), so no worker runs during the migrations. Each worker is then updated in one `docker service update --image ... --replicas N`, followed by its assert |
 | `deploy.migrate` | `doctrine:database:create` + `doctrine:migrations:migrate` in the running container of `main_service`, found by exact Swarm service label (used by `deploy.prod` and `deploy.update`; `doctrine.migrate` of `app/` stays the dev rule) |
 | `rollback` | `TAG=<tag>` required. Backup (mandatory), then reverts the Doctrine migrations added since the tag that are recorded in `doctrine_migration_versions` (`migrations:execute --down`, newest first; unrecorded ones are skipped), then rolls the images back. `RESTORE=1\|<dump file>` restores a dump instead of reverting migrations: `RESTORE=1` takes the newest dump taken while `TAG` was the running version (`<stack>-<TAG>-<ts>.dump`) and fails when there is none; the rollback's own safety backup is `<stack>_rollback-<ts>.dump` and is never selected. `castor` must be in the PATH |
-| `deploy.recover` | Run it when a deploy or rollback failed (`if: failure()`). Normally it rescales the workers to their replicas. It reads `recover_state`: after a failed `rollback` that already changed the database, the workers are first updated to the image of the rollback `TAG` (never started on the newer image against the older schema), then scaled up; after a failed `deploy.prod`, or a `rollback` that failed during its database step, the database and the images may not match, so the workers stay drained and it exits 1 loudly. Fix the cause and rerun, or force them up with `make deploy.workers.scale_up` |
+| `deploy.recover` | Run it when a deploy or rollback failed (`if: failure()`). Normally it rescales the workers to their replicas. It reads `recover_state`: after a failed `rollback` that already changed the database, the workers are first updated to the image of the rollback `TAG` (never started on the newer image against the older schema), updated with their replicas in the same operation; after a failed `deploy.prod`, or a `rollback` that failed during its database step, the database and the images may not match, so the workers stay drained and it exits 1 loudly. Fix the cause and rerun, or force them up with `make deploy.workers.scale_up` |
 | `db.backup` | `pg_dump` into `/backups` of the db container, named `<stack>-<running version>-<ts>.dump` (version = tag of the main service image; `<stack>_unversioned-<ts>.dump` when unknown); fails when the db container is missing, except with `backup_optional=1` (set by `deploy.prod` for a first deploy). The dump is written with mode `0600` to a hidden temp file, checked with `pg_restore -l` and only then moved to its name: a failing, empty or unreadable dump fails the backup, leaves nothing behind and purges nothing. After a good dump, retention keeps the `backup_keep` newest dumps of the same prefix (`<stack>-<version>-`, `<stack>_rollback-`, `<stack>_unversioned-` each count separately), then the `backup_max` newest dumps of the whole stack, whatever the name shape (`<stack>-<ts>`, `<stack>-<version>-<ts>`, `<stack>_<label>-<ts>`), ordered by the timestamp in the name. Files that do not end in `-YYYYMMDD-HHMMSS.dump` are never removed. The dump chosen by `rollback` for `RESTORE` and the dump just written are never purged; a retention failure never fails the deploy |
 | `db.restore` | `dump=<file>` or `dump=1` (newest backup): drops every `db_schemas` schema, recreates `public` (pg_dump recreates the other schemas itself), then restores, all in one transaction (a corrupt dump or a failing restore leaves the database untouched); `dump=1` takes the newest backup of any kind |
 | `deploy.assert_image` | Fail unless `assert_service` runs `assert_image:$TAG`, healthy |
