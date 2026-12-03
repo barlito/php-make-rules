@@ -166,7 +166,12 @@ ln -s "$root" "$app/make"
   git add -A && git commit -q -m v2 && git tag v2
 ) || exit 1
 
-mk() { local t="$1"; shift; (cd "$app" && timeout "$t" make --no-print-directory "$@"); }
+mk() { # mk <timeout> <make args>: prints the elapsed seconds of the run
+  local t="$1" start="$SECONDS" rc; shift
+  (cd "$app" && timeout "$t" make --no-print-directory "$@"); rc=$?
+  echo "TIMING make $* : $((SECONDS - start))s (exit $rc)"
+  return "$rc"
+}
 sql() { docker exec "$(docker ps -q --filter "label=com.docker.swarm.service.name=${stack}_db" | head -n1)" psql -U app -d app -tA -c "$1"; }
 service_image() { docker service inspect --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}' "${stack}_$1" 2>/dev/null | sed 's/@.*//'; }
 running() { docker service ps "${stack}_$1" --filter desired-state=running --format '{{.CurrentState}}' 2>/dev/null | grep -c '^Running'; }
