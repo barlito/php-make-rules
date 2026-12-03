@@ -130,7 +130,7 @@ check "deploy.update defaults" carapp 0 -n deploy.update && {
     "castor barlito:castor:assert-deployed carapp_php barlito/carapp:v1.2.0" \
     "castor barlito:castor:wait-php-container --service=php --stack=carapp" \
     "doctrine:migrations:migrate" \
-    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
+    "docker service update --detach --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
     "castor barlito:castor:assert-deployed carapp_message_worker barlito/carapp-worker:v1.2.0" \
     "https://carapp.barlito.fr/" \
     "docker container prune -f"
@@ -154,7 +154,7 @@ check "rollback defaults" carapp 0 -n rollback && {
     "echo \"v1.2.0\" >" \
     "docker service update --with-registry-auth --image barlito/carapp:v1.2.0 carapp_php" \
     "castor barlito:castor:assert-deployed carapp_php barlito/carapp:v1.2.0" \
-    "docker service update --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
+    "docker service update --detach --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_message_worker" \
     "https://carapp.barlito.fr/" \
     "docker container prune -f"
   hasnt "rollback without RESTORE does not restore" "pg_restore -f"
@@ -217,7 +217,7 @@ fixture workers 'worker_services=message_worker:2 mailer'
 check "multi workers update" workers 0 -n deploy.update && {
   has "drain first worker" "docker service scale --detach carapp_message_worker=0"
   has "drain second worker" "docker service scale --detach carapp_mailer=0"
-  has "update first worker to 2 replicas" "--image barlito/carapp-worker:v1.2.0 --replicas 2 carapp_message_worker"
+  has "update first worker to 2 replicas" "--detach --with-registry-auth --image barlito/carapp-worker:v1.2.0 --replicas 2 carapp_message_worker"
   has "update second worker to 1 replica" "--image barlito/carapp-worker:v1.2.0 --replicas 1 carapp_mailer"
   has "assert second worker" "castor barlito:castor:assert-deployed carapp_mailer barlito/carapp-worker:v1.2.0"
 }

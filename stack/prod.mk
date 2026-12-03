@@ -185,8 +185,9 @@ deploy.worker.start:
 	docker service scale --detach $(stack_name)_$(call worker_name,$(worker))=$(call worker_replicas,$(worker))
 	$(MAKE) deploy.assert_image assert_service=$(call worker_name,$(worker)) assert_image=$(worker_image_name)
 
+# Detached: the assert that follows waits for the update to finish and fails on a rollback or an unhealthy task
 deploy.worker.update:
-	$(MAKE) docker.service.update args="--with-registry-auth --image $(worker_image_name):$(TAG) --replicas $(call worker_replicas,$(worker)) $(stack_name)_$(call worker_name,$(worker))"
+	$(MAKE) docker.service.update args="--detach --with-registry-auth --image $(worker_image_name):$(TAG) --replicas $(call worker_replicas,$(worker)) $(stack_name)_$(call worker_name,$(worker))"
 	$(MAKE) deploy.assert_image assert_service=$(call worker_name,$(worker)) assert_image=$(worker_image_name)
 
 # TAG=<tag> required; RESTORE=1|<dump file> restores the DB instead of reverting migrations
